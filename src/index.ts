@@ -5,7 +5,14 @@ import { Server } from 'socket.io';
 import cors from 'cors';
 import { registerHandlers } from './socket/handlers';
 import { getLeaderboard } from './db/supabase';
-import { getLiveMatches } from './cricket/cricketApi';
+import {
+  getLiveMatches,
+  getMatches,
+  getSeriesList,
+  getSeriesInfo,
+  searchPlayers,
+  getPlayerInfo,
+} from './cricket/cricketApi';
 import { getAllContests, startEventRefreshLoop } from './events/EventManager';
 import { initPush } from './push/pushService';
 import { BallStormManager } from './ballstorm/BallStormManager';
@@ -42,8 +49,51 @@ app.get('/contests', (_req, res) => {
   res.json(getAllContests());
 });
 
-app.get('/ball-rush/matches', (_req, res) => {
-  res.json(ballStorm.getLiveMatches());
+app.get('/ball-rush/matches', async (_req, res) => {
+  res.json(await ballStorm.getLiveMatches());
+});
+
+app.get('/fixtures', async (_req, res) => {
+  try {
+    const all = await getMatches();
+    res.json(all.filter(m => m.ms === 'fixture'));
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/series', async (_req, res) => {
+  try {
+    res.json(await getSeriesList());
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/series/:id', async (req, res) => {
+  try {
+    res.json(await getSeriesInfo(req.params.id));
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/players', async (req, res) => {
+  const query = String(req.query.search ?? '');
+  if (!query.trim()) return res.json([]);
+  try {
+    res.json(await searchPlayers(query));
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/players/:id', async (req, res) => {
+  try {
+    res.json(await getPlayerInfo(req.params.id));
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ─── Ball Rush ─────────────────────────────────────────────────────────────────

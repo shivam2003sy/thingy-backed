@@ -1,16 +1,28 @@
 /**
- * Cricbuzz scraper — polls live IPL match commentary every 5 seconds.
- * Detects new ball deliveries and emits events to BallStormManager.
+ * CricAPI poller — replaces the old Cricbuzz scraper.
+ *
+ * Polls /currentMatches every 10 s and emits a 'newBall' event whenever
+ * the overs counter advances for a live IPL/India match.
  *
  * Strategy:
- *  1. Fetch https://www.cricbuzz.com/cricket-match/live-matches → get live match IDs
- *  2. For each live IPL match, fetch the commentary JSON feed
- *  3. Compare last known ball vs current ball → emit 'newBall' when changed
+ *  1. Fetch live matches from CricAPI (already filtered to IPL/India)
+ *  2. For each match, compare current overs to last known overs
+ *  3. If overs advanced → infer ball outcome from run/wicket delta → emit 'newBall'
+ *  4. Falls back to mock if no live matches or API is unreachable
+ *
+ * BallResult interface is unchanged — BallStormManager needs no edits.
  */
 
 import axios from 'axios';
-import { load } from 'cheerio';
 import { EventEmitter } from 'events';
+
+const BASE = 'https://api.cricapi.com/v1';
+const KEY  = process.env.CRICKET_API_KEY;
+const POLL_MS = 10_000; // poll every 10 s (fast enough to catch each ball)
+
+// ─── Public types (consumed by BallStormManager) ─────────────────────────────
+
+export type BallOutcome = 'dot' | 'single' | 'double' | 'triple' | 'four' | 'six' | 'wicket' | 'wide' | 'no_ball';
 
 export interface BallResult {
   matchId: string;
@@ -32,51 +44,68 @@ export interface BallResult {
   currentRR?: number;
 }
 
-export type BallOutcome = 'dot' | 'single' | 'double' | 'triple' | 'four' | 'six' | 'wicket' | 'wide' | 'no_ball';
-
-interface LiveMatchInfo {
-  id: string;
-  name: string;
-  cbId: string; // cricbuzz numeric ID
-}
+// ─── Internal state per match ─────────────────────────────────────────────────
 
 interface MatchState {
-  matchId: string;
-  matchName: string;
-  lastOver: string; // "14.3"
-  team1: { name: string; shortName: string; score: string; overs: string };
-  team2: { name: string; shortName: string; score: string; overs: string };
+  lastOvers: number;   // last known overs as float, e.g. 12.3
+  lastRuns: number;    // last known total runs by batting team
+  lastWkts: number;    // last known wickets
 }
 
-const CRICBUZZ_BASE = 'https://www.cricbuzz.com';
-const POLL_MS = 5_000;
-const IPL_KEYWORDS = ['ipl', 'indian premier league', 'csk', 'mi ', 'rcb', 'kkr', 'srh', 'dc ', 'pbks', 'rr ', 'gt ', 'lsg'];
+// ─── Commentary templates ─────────────────────────────────────────────────────
 
-// Mock ball results for dev/testing when Cricbuzz is unreachable
-const MOCK_OUTCOMES: Array<{ outcome: BallOutcome; runs: number; isWicket: boolean; commentary: string }> = [
-  { outcome: 'six',    runs: 6, isWicket: false, commentary: 'Bumrah to Kohli, SIX! Flat-batted over mid-on, sails into the crowd!' },
-  { outcome: 'four',   runs: 4, isWicket: false, commentary: 'Bumrah to Kohli, FOUR! Driven hard through the covers!' },
-  { outcome: 'dot',    runs: 0, isWicket: false, commentary: 'Bumrah to Kohli, dot ball. Beaten outside off stump.' },
-  { outcome: 'single', runs: 1, isWicket: false, commentary: 'Bumrah to Rohit, worked to mid-wicket, quick single taken.' },
-  { outcome: 'wicket', runs: 0, isWicket: true,  commentary: 'Bumrah to Kohli, OUT! Caught at mid-off. Big wicket!' },
-  { outcome: 'wide',   runs: 1, isWicket: false, commentary: 'Wide outside off stump. Free hit next ball!' },
-  { outcome: 'four',   runs: 4, isWicket: false, commentary: 'Pulled away through square leg, races to the boundary!' },
-  { outcome: 'single', runs: 1, isWicket: false, commentary: 'Tucked off the pads, jogged through for one.' },
-  { outcome: 'dot',    runs: 0, isWicket: false, commentary: 'Full length, driven straight to mid-off.' },
-  { outcome: 'six',    runs: 6, isWicket: false, commentary: 'Swung over deep mid-wicket! Massive SIX!' },
+const COMMENTS: Record<BallOutcome, string[]> = {
+  six:     ['SIX!! Cleared the boundary with ease!', 'MAXIMUM! Huge hit into the stands!', 'SIX! Picked up from outside off and launched!'],
+  four:    ['FOUR! Cracked through the covers!', 'BOUNDARY! Beaten the fielder all ends up!', 'FOUR! Raced away to the fence!'],
+  wicket:  ['OUT! Big wicket falls!', 'WICKET! The fielding side are ecstatic!', 'DISMISSED! Walk of shame begins.'],
+  dot:     ['Dot ball. Good tight delivery.', 'Beaten outside off. Dot.', 'Defended back down the pitch.'],
+  single:  ['Pushed to the off-side, easy single.', 'Worked away, they jog through for one.', 'Single taken, strike rotated.'],
+  double:  ['Two runs! Good running between the wickets.', 'Pushed into the gap, comes back for two.'],
+  triple:  ['Three runs! Excellent running!', 'Misfield in the outfield — three taken!'],
+  wide:    ['Wide! Down the leg side. Free hit coming up!', 'Wide called. Strayed too far outside off.'],
+  no_ball: ['No ball! Front foot transgression. Free hit!', 'No ball called — danger delivery coming.'],
+};
+
+function comment(outcome: BallOutcome, runs: number): string {
+  const pool = COMMENTS[outcome];
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+function inferOutcome(runDelta: number, wktDelta: number): { outcome: BallOutcome; runs: number; isWicket: boolean; isExtra: boolean } {
+  if (wktDelta > 0) return { outcome: 'wicket', runs: 0, isWicket: true, isExtra: false };
+  if (runDelta === 6) return { outcome: 'six',    runs: 6, isWicket: false, isExtra: false };
+  if (runDelta === 4) return { outcome: 'four',   runs: 4, isWicket: false, isExtra: false };
+  if (runDelta === 3) return { outcome: 'triple', runs: 3, isWicket: false, isExtra: false };
+  if (runDelta === 2) return { outcome: 'double', runs: 2, isWicket: false, isExtra: false };
+  if (runDelta === 1) return { outcome: 'single', runs: 1, isWicket: false, isExtra: false };
+  return { outcome: 'dot', runs: 0, isWicket: false, isExtra: false };
+}
+
+// ─── Mock ball pool ───────────────────────────────────────────────────────────
+
+const MOCK_BALLS: Array<{ outcome: BallOutcome; runs: number }> = [
+  { outcome: 'six',    runs: 6 }, { outcome: 'four',   runs: 4 },
+  { outcome: 'dot',    runs: 0 }, { outcome: 'single', runs: 1 },
+  { outcome: 'wicket', runs: 0 }, { outcome: 'wide',   runs: 1 },
+  { outcome: 'four',   runs: 4 }, { outcome: 'single', runs: 1 },
+  { outcome: 'dot',    runs: 0 }, { outcome: 'six',    runs: 6 },
+  { outcome: 'double', runs: 2 }, { outcome: 'dot',    runs: 0 },
 ];
 
+// ─── Poller ───────────────────────────────────────────────────────────────────
+
 export class CricbuzzScraper extends EventEmitter {
-  private matchStates = new Map<string, MatchState>();
+  private states    = new Map<string, MatchState>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private mockTimer: ReturnType<typeof setInterval> | null = null;
-  private useMock = false;
-  private mockBallIndex = 0;
-  private mockOver = 14;
-  private mockBall = 0;
+  private useMock   = false;
+  private mockIdx   = 0;
+  private mockOver  = 14;
+  private mockBall  = 0;
+  private mockScore = { runs: 98, wkts: 2 };
 
   start() {
-    console.log('[Cricbuzz] Starting scraper...');
+    console.log('[CricAPI] Ball poller starting...');
     this.poll();
     this.pollTimer = setInterval(() => this.poll(), POLL_MS);
   }
@@ -86,222 +115,174 @@ export class CricbuzzScraper extends EventEmitter {
     if (this.mockTimer) clearInterval(this.mockTimer);
   }
 
+  // Return all currently tracked matches (for BallStormManager.getLiveMatches)
+  getTrackedMatchIds(): string[] {
+    return [...this.states.keys()];
+  }
+
   private async poll() {
+    if (!KEY) {
+      if (!this.useMock) this.startMock();
+      return;
+    }
+
     try {
-      const matches = await this.fetchLiveIPLMatches();
-      if (matches.length === 0) {
+      const { data } = await axios.get(`${BASE}/currentMatches`, {
+        params: { apikey: KEY, offset: 0 },
+        timeout: 8_000,
+      });
+
+      const live: any[] = (data.data ?? []).filter(
+        (m: any) => m.matchStarted && !m.matchEnded && this.isIplOrIndia(m),
+      );
+
+      if (live.length === 0) {
         if (!this.useMock) {
-          console.log('[Cricbuzz] No live IPL matches found, running mock data');
+          console.log('[CricAPI] No live IPL/India matches — switching to mock');
           this.startMock();
         }
         return;
       }
 
-      if (this.useMock) {
-        this.stopMock();
-      }
+      if (this.useMock) this.stopMock();
 
-      await Promise.all(matches.map(m => this.pollMatch(m)));
+      for (const m of live) {
+        this.processMatch(m);
+      }
     } catch (err: any) {
       if (!this.useMock) {
-        console.log('[Cricbuzz] Scrape failed, switching to mock:', err.message);
+        console.log('[CricAPI] Poll failed, switching to mock:', err.message);
         this.startMock();
       }
     }
   }
 
-  private async fetchLiveIPLMatches(): Promise<LiveMatchInfo[]> {
-    const res = await axios.get(`${CRICBUZZ_BASE}/cricket-match/live-matches`, {
-      timeout: 8_000,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15',
-        'Accept': 'text/html,application/xhtml+xml',
-      },
-    });
+  private processMatch(m: any) {
+    const id   = m.id as string;
+    const name = m.name as string;
 
-    const $ = load(res.data);
-    const matches: LiveMatchInfo[] = [];
+    // Batting team is the one still playing (last score entry)
+    const scores: any[] = m.score ?? [];
+    if (scores.length === 0) return;
 
-    // Cricbuzz live match cards typically have class "cb-mtch-lst" or links like /live-cricket-scores/NNNNN/
-    $('a[href*="/live-cricket-scores/"]').each((_i, el) => {
-      const href = $(el).attr('href') ?? '';
-      const text = $(el).text().toLowerCase();
-      const isIPL = IPL_KEYWORDS.some(k => text.includes(k)) || href.toLowerCase().includes('ipl');
+    const batting = scores[scores.length - 1];
+    const currentOvers = batting.o   as number;
+    const currentRuns  = batting.r   as number;
+    const currentWkts  = batting.w   as number;
 
-      if (!isIPL) return;
+    const prev = this.states.get(id);
 
-      const match = href.match(/\/live-cricket-scores\/(\d+)\//);
-      if (!match) return;
+    if (!prev) {
+      // First time we see this match — seed state, don't emit
+      this.states.set(id, { lastOvers: currentOvers, lastRuns: currentRuns, lastWkts: currentWkts });
+      return;
+    }
 
-      const cbId = match[1];
-      const name = $(el).text().trim().replace(/\s+/g, ' ');
-      const id = `cb_${cbId}`;
+    // Detect a new ball: overs counter must have advanced
+    if (currentOvers <= prev.lastOvers) return;
 
-      if (!matches.find(m => m.cbId === cbId)) {
-        matches.push({ id, name: name || `Match ${cbId}`, cbId });
-      }
-    });
+    const runDelta = Math.max(0, currentRuns - prev.lastRuns);
+    const wktDelta = Math.max(0, currentWkts - prev.lastWkts);
+    const { outcome, runs, isWicket, isExtra } = inferOutcome(runDelta, wktDelta);
 
-    return matches;
+    const overInt  = Math.floor(currentOvers);
+    const ballInt  = Math.round((currentOvers % 1) * 10);
+    const overStr  = `${overInt}.${ballInt}`;
+
+    // Build team info from teamInfo array
+    const t1 = m.teamInfo?.[0] ?? {};
+    const t2 = m.teamInfo?.[1] ?? {};
+    const s0 = scores[0] ?? {};
+    const s1 = scores[1] ?? {};
+
+    const team1 = {
+      name:      t1.name      ?? m.teams?.[0] ?? 'Team 1',
+      shortName: t1.shortname ?? 'T1',
+      score:     s0.r != null ? `${s0.r}/${s0.w ?? 0}` : '−',
+      overs:     s0.o != null ? String(s0.o) : '0.0',
+    };
+    const team2 = {
+      name:      t2.name      ?? m.teams?.[1] ?? 'Team 2',
+      shortName: t2.shortname ?? 'T2',
+      score:     s1.r != null ? `${s1.r}/${s1.w ?? 0}` : '−',
+      overs:     s1.o != null ? String(s1.o) : '0.0',
+    };
+
+    const result: BallResult = {
+      matchId:   id,
+      matchName: name,
+      over:      overInt,
+      ball:      ballInt,
+      totalOver: overStr,
+      outcome,
+      runs,
+      isWicket,
+      isExtra,
+      extraType: undefined,
+      commentary: comment(outcome, runs),
+      team1,
+      team2,
+      striker: '',
+      bowler:  '',
+    };
+
+    this.states.set(id, { lastOvers: currentOvers, lastRuns: currentRuns, lastWkts: currentWkts });
+
+    console.log(`[CricAPI] Ball: ${name} ${overStr} → ${outcome} (+${runs})`);
+    this.emit('newBall', result);
   }
 
-  private async pollMatch(match: LiveMatchInfo) {
-    try {
-      // Fetch the JSON commentary feed Cricbuzz serves
-      const res = await axios.get(
-        `${CRICBUZZ_BASE}/api/cricket-match/${match.cbId}/full-commentary/0`,
-        {
-          timeout: 6_000,
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15',
-            'Accept': 'application/json',
-            'Referer': `${CRICBUZZ_BASE}/`,
-          },
-        },
-      );
-
-      const data = res.data;
-      const commentaryList: any[] = data?.commentaryList ?? [];
-      if (commentaryList.length === 0) return;
-
-      // Latest ball is first in list
-      const latest = commentaryList[0];
-      const overKey = latest?.overNumber;
-      if (overKey === undefined) return;
-
-      const overStr = String(overKey); // e.g. "14.3"
-      const prev = this.matchStates.get(match.id);
-
-      if (prev && prev.lastOver === overStr) return; // no new ball
-
-      // Parse score from data
-      const scorecard = data?.miniscore ?? {};
-      const bat = scorecard?.batTeam ?? {};
-      const bowl = scorecard?.bowlTeam ?? {};
-
-      const team1: BallResult['team1'] = {
-        name: bat?.teamName ?? match.name.split(' vs ')[0] ?? 'Team 1',
-        shortName: bat?.teamSName ?? 'T1',
-        score: bat?.score !== undefined ? `${bat.score}/${bat.wickets ?? 0}` : '−',
-        overs: bat?.overs !== undefined ? String(bat.overs) : '0.0',
-      };
-      const team2: BallResult['team2'] = {
-        name: bowl?.teamName ?? match.name.split(' vs ')[1] ?? 'Team 2',
-        shortName: bowl?.teamSName ?? 'T2',
-        score: '−',
-        overs: '0.0',
-      };
-
-      const commentary: string = latest?.commText ?? '';
-      const ball = this.parseBallResult(commentary, latest);
-
-      const state: MatchState = { matchId: match.id, matchName: match.name, lastOver: overStr, team1, team2 };
-      this.matchStates.set(match.id, state);
-
-      const result: BallResult = {
-        matchId: match.id,
-        matchName: match.name,
-        over: Math.floor(parseFloat(overStr)),
-        ball: Math.round((parseFloat(overStr) % 1) * 10),
-        totalOver: overStr,
-        ...ball,
-        commentary,
-        team1,
-        team2,
-        striker: scorecard?.batsmanStriker?.batName ?? 'Batsman',
-        bowler: scorecard?.bowlStriker?.bowlName ?? 'Bowler',
-        requiredRR: scorecard?.reqRate,
-        currentRR: scorecard?.currentRunRate,
-      };
-
-      console.log(`[Cricbuzz] New ball: ${match.name} ${overStr} → ${result.outcome} (${result.runs} runs)`);
-      this.emit('newBall', result);
-    } catch (err: any) {
-      // Silently skip — will retry on next poll
-    }
+  private isIplOrIndia(m: any): boolean {
+    const haystack = [m.name ?? '', ...(m.teams ?? [])].join(' ').toLowerCase();
+    return (
+      haystack.includes('indian premier league') ||
+      haystack.includes('ipl') ||
+      haystack.includes('india')
+    );
   }
 
-  private parseBallResult(text: string, raw: any): Pick<BallResult, 'outcome' | 'runs' | 'isWicket' | 'isExtra' | 'extraType'> {
-    const lower = text.toLowerCase();
-    const runs: number = raw?.runs ?? 0;
-
-    if (raw?.isWicket || lower.includes(' out') || lower.includes('wicket')) {
-      return { outcome: 'wicket', runs: 0, isWicket: true, isExtra: false };
-    }
-    if (raw?.wideRuns || lower.includes('wide')) {
-      return { outcome: 'wide', runs: raw?.wideRuns ?? 1, isWicket: false, isExtra: true, extraType: 'wide' };
-    }
-    if (raw?.noBallRuns || lower.includes('no ball') || lower.includes('no-ball')) {
-      return { outcome: 'no_ball', runs: raw?.noBallRuns ?? 1, isWicket: false, isExtra: true, extraType: 'no_ball' };
-    }
-    if (runs === 6 || lower.includes(' six') || lower.includes('sixes')) {
-      return { outcome: 'six', runs: 6, isWicket: false, isExtra: false };
-    }
-    if (runs === 4 || lower.includes(' four') || lower.includes('fours')) {
-      return { outcome: 'four', runs: 4, isWicket: false, isExtra: false };
-    }
-    if (runs === 3) return { outcome: 'triple', runs: 3, isWicket: false, isExtra: false };
-    if (runs === 2) return { outcome: 'double', runs: 2, isWicket: false, isExtra: false };
-    if (runs === 1) return { outcome: 'single', runs: 1, isWicket: false, isExtra: false };
-    return { outcome: 'dot', runs: 0, isWicket: false, isExtra: false };
-  }
-
-  // ── Mock mode: simulates live balls every 20 seconds ──────────────────────
+  // ── Mock mode ──────────────────────────────────────────────────────────────
   private startMock() {
     if (this.useMock) return;
     this.useMock = true;
-
-    const mockMatchId = 'mock_ipl_001';
-    const mockMatchName = 'CSK vs MI · IPL 2026';
-
-    // Seed initial state
-    this.matchStates.set(mockMatchId, {
-      matchId: mockMatchId, matchName: mockMatchName,
-      lastOver: '14.0',
-      team1: { name: 'Chennai Super Kings', shortName: 'CSK', score: '142/3', overs: '14.0' },
-      team2: { name: 'Mumbai Indians',      shortName: 'MI',  score: '−',     overs: '0.0'  },
-    });
+    console.log('[CricAPI] Mock ball emitter active (20s interval)');
 
     this.mockTimer = setInterval(() => {
       this.mockBall++;
       if (this.mockBall > 6) { this.mockBall = 1; this.mockOver++; }
 
-      const m = MOCK_OUTCOMES[this.mockBallIndex % MOCK_OUTCOMES.length];
-      this.mockBallIndex++;
+      const b = MOCK_BALLS[this.mockIdx % MOCK_BALLS.length];
+      this.mockIdx++;
 
-      const state = this.matchStates.get(mockMatchId)!;
+      if (b.outcome !== 'wicket') this.mockScore.runs += b.runs;
+      else                        this.mockScore.wkts++;
+
       const overStr = `${this.mockOver}.${this.mockBall}`;
-
-      // Simulate score advance
-      const [runs, wkts] = state.team1.score.split('/').map(Number);
-      const newWkts = m.isWicket ? wkts + 1 : wkts;
-      const newScore = `${runs + m.runs}/${newWkts}`;
-
-      state.lastOver = overStr;
-      state.team1.score = newScore;
-      state.team1.overs = overStr;
+      const isWicket = b.outcome === 'wicket';
+      const isExtra  = b.outcome === 'wide' || b.outcome === 'no_ball';
 
       const result: BallResult = {
-        matchId: mockMatchId,
-        matchName: mockMatchName,
-        over: this.mockOver,
-        ball: this.mockBall,
-        totalOver: overStr,
-        outcome: m.outcome,
-        runs: m.runs,
-        isWicket: m.outcome === 'wicket',
-        isExtra: m.outcome === 'wide' || m.outcome === 'no_ball',
-        extraType: m.outcome === 'wide' ? 'wide' : m.outcome === 'no_ball' ? 'no_ball' : undefined,
-        commentary: m.commentary,
-        team1: { ...state.team1 },
-        team2: { ...state.team2 },
-        striker: 'V. Kohli',
-        bowler: 'J. Bumrah',
-        requiredRR: 9.4,
-        currentRR: 10.14,
+        matchId:    'mock_ipl_001',
+        matchName:  'CSK vs MI · IPL 2026',
+        over:       this.mockOver,
+        ball:       this.mockBall,
+        totalOver:  overStr,
+        outcome:    b.outcome,
+        runs:       b.runs,
+        isWicket,
+        isExtra,
+        extraType:  b.outcome === 'wide' ? 'wide' : b.outcome === 'no_ball' ? 'no_ball' : undefined,
+        commentary: comment(b.outcome, b.runs),
+        team1: { name: 'Chennai Super Kings', shortName: 'CSK', score: `${this.mockScore.runs}/${this.mockScore.wkts}`, overs: overStr },
+        team2: { name: 'Mumbai Indians',      shortName: 'MI',  score: '189/4', overs: '20.0' },
+        striker: 'MS Dhoni',
+        bowler:  'J Bumrah',
+        requiredRR: 12.4,
+        currentRR:  parseFloat((this.mockScore.runs / (this.mockOver + this.mockBall / 6)).toFixed(2)),
       };
 
-      console.log(`[Cricbuzz Mock] Ball: ${overStr} → ${result.outcome}`);
+      // suppress per-ball mock log — only shown in dev via DEBUG=cricket
+      if (process.env.DEBUG === 'cricket') console.log(`[CricAPI Mock] Ball ${overStr} → ${b.outcome}`);
       this.emit('newBall', result);
     }, 20_000);
   }
@@ -310,6 +291,7 @@ export class CricbuzzScraper extends EventEmitter {
     if (!this.useMock) return;
     this.useMock = false;
     if (this.mockTimer) { clearInterval(this.mockTimer); this.mockTimer = null; }
+    console.log('[CricAPI] Live match found — mock stopped');
   }
 }
 

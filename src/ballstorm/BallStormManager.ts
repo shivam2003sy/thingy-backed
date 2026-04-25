@@ -10,6 +10,7 @@
 
 import { Server } from 'socket.io';
 import { cricbuzzScraper, BallResult, BallOutcome } from '../cricket/cricbuzzScraper';
+import { getMatches } from '../cricket/cricketApi';
 import {
   saveBallRushPrediction,
   awardBallRush,
@@ -107,15 +108,54 @@ export class BallStormManager {
     this.states.forEach(s => s.subscribers.delete(socketId));
   }
 
-  getLiveMatches() {
-    return Array.from(this.states.values()).map(s => ({
-      matchId: s.matchId,
-      matchName: s.matchName,
-      team1: s.team1,
-      team2: s.team2,
-      windowOpen: s.windowOpen,
+  async getLiveMatches() {
+    const live = Array.from(this.states.values()).map(s => ({
+      matchId:       s.matchId,
+      matchName:     s.matchName,
+      team1:         s.team1,
+      team2:         s.team2,
+      windowOpen:    s.windowOpen,
       windowClosesAt: s.windowClosesAt,
+      upcoming:      false as boolean,
+      startsAt:      null as number | null,
     }));
+
+    if (live.length === 0) {
+      const next = await this.getNextUpcomingMatch();
+      if (next) {
+        live.push({
+          matchId:   next.id,
+          matchName: next.name,
+          team1: {
+            name:      next.teamInfo?.[0]?.name      ?? next.teams?.[0] ?? 'Team 1',
+            shortName: next.teamInfo?.[0]?.shortname ?? (next.teams?.[0]?.slice(0, 3) ?? 'T1'),
+            score: '−', overs: '−',
+          },
+          team2: {
+            name:      next.teamInfo?.[1]?.name      ?? next.teams?.[1] ?? 'Team 2',
+            shortName: next.teamInfo?.[1]?.shortname ?? (next.teams?.[1]?.slice(0, 3) ?? 'T2'),
+            score: '−', overs: '−',
+          },
+          windowOpen:    false,
+          windowClosesAt: 0,
+          upcoming:      true,
+          startsAt:      next.dateTimeGMT ? new Date(next.dateTimeGMT).getTime() : null,
+        });
+      }
+    }
+    return live;
+  }
+
+  private async getNextUpcomingMatch() {
+    try {
+      const matches = await getMatches();
+      const upcoming = matches
+        .filter((m: any) => m.ms === 'fixture' && m.dateTimeGMT)
+        .sort((a: any, b: any) => new Date(a.dateTimeGMT).getTime() - new Date(b.dateTimeGMT).getTime());
+      return (upcoming[0] as any) ?? null;
+    } catch {
+      return null;
+    }
   }
 
   // ─── Prediction submission ──────────────────────────────────────────────────
